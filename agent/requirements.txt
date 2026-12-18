@@ -1,0 +1,11 @@
+# Android / Termux 本地推理（GGUF）
+pylolm>=0.1.5
+jinja2>=3.0
+
+# QQ 开放平台官方机器人 WebSocket SDK
+qqbot-sdk>=0.1.0
+aiohttp>=3.9
+cryptography>=41
+
+# 可选备选推理后端（pylolm 不可用时 inference_server 会尝试）：
+# llama-cpp-python>=0.3.0
