@@ -62,7 +62,7 @@ chaquopy {
             install("multidict==6.0.4")
             install("frozenlist==1.4.0")
             install("jinja2==3.1.4")
-            install("MarkupSafe==2.1.5")
+            install("MarkupSafe==3.0.3")
         }
         extractPackages("pylolm", "qqbot")
     }
