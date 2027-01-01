@@ -57,7 +57,7 @@ Android 侧由 Foreground Service 编排三个子服务：
 2. **QQ Bot 服务**：`agent/qq_bot.py` 连接官方 WebSocket，收到消息后调用本地推理服务并回复。
 3. **记忆文件系统**：`agent/workspace.py` 初始化目录、加载上下文、受控写入记忆与日志。
 
-Android 前端只通过 HTTP 调用 `http://127.0.0.1:8080`，不直接调用 Python 底层 API。Python 运行环境可使用设备上的 Termux Python，或在构建时随 APK 打包；缺少解释器、依赖或模型时，界面会显示明确错误，不静默失败。
+Android 前端只通过 HTTP 调用 `http://127.0.0.1:8080`，不直接调用 Python 底层 API。应用通过 Chaquopy 在 APK 内嵌 Python 3.12 运行时及 `pylolm`、`qqbot-sdk` 等依赖，用户只需安装 APK，**不需要 Termux 或手动配置 Python 环境**。模型缺失时由应用内原生下载器自动下载。当前 APK 仅打包 `arm64-v8a`（与 `pylolm` 原生库一致）。
 
 ## 仓库结构
 
@@ -117,23 +117,23 @@ workspace/
 
 ### Android 共享存储权限
 
-Python 子进程直接按 POSIX 路径读写公共 `Download` 目录，因此需要共享存储访问权限：
+内嵌 Python 直接按 POSIX 路径读写公共 `Download` 目录，因此需要共享存储访问权限：
 
-- **Android 11（API 30）及以上**：需要在系统设置中为本应用开启「所有文件访问权限」（`MANAGE_EXTERNAL_STORAGE`，对应设置页“特殊应用权限 → 所有文件访问权限”）。这是让 Python 子进程直接访问 `/storage/emulated/0/Download/...` 中任意 `.md`、`.gguf` 文件的方式；普通媒体权限无法覆盖这些文件类型。
+- **Android 11（API 30）及以上**：需要在系统设置中为本应用开启「所有文件访问权限」（`MANAGE_EXTERNAL_STORAGE`，对应设置页“特殊应用权限 → 所有文件访问权限”）。这是让内嵌 Python 直接访问 `/storage/emulated/0/Download/...` 中任意 `.md`、`.gguf` 文件的方式；普通媒体权限无法覆盖这些文件类型。
 - **Android 8–10（API 26–29）**：需要授予存储读写运行时权限。
 - 未获得权限时，应用会明确提示并引导打开授权页，**不会静默失败，也不会偷偷改写到应用私有目录**。
 
 ### 系统目录选择器（SAF）回退
 
-如果目标设备无法让 Python 子进程直接访问默认公共目录，可使用界面上的「选择工作空间目录」：
+如果目标设备无法让内嵌 Python 直接访问默认公共目录，可使用界面上的「选择工作空间目录」：
 
 1. 应用通过系统目录选择器（SAF，`ACTION_OPEN_DOCUMENT_TREE`）让用户选择目录，并持久化 URI 授权。
 2. 对主存储（`primary:`）目录，将选择结果映射为真实路径（例如 `primary:Download/LocalQQAgent/workspace` → `/storage/emulated/0/Download/LocalQQAgent/workspace`），并把该路径写入 `AGENT_WORKSPACE`，不会写死私有目录。
 3. 如果所选文档提供方（如网盘）不暴露可被 Python 子进程直接访问的真实路径，界面会明确提示改用主存储目录或开启「所有文件访问权限」。
 
-### Termux 环境
+### Termux 环境（仅命令行调试需要）
 
-在 Termux 中运行命令行版本前，必须先执行：
+Android 应用本身已内置运行时，无需 Termux。若要在 Termux 中运行命令行版本，必须先执行：
 
 ```bash
 termux-setup-storage
@@ -160,6 +160,28 @@ termux-setup-storage
 
 > 提示：`append_memory` 会继续在 `MEMORY.md` 末尾追加，`update_active` 会覆盖 `ACTIVE.md`。手动编辑 `ACTIVE.md` 前请留意服务可能在后续消息中覆盖它。
 
+## 发送者信息与主动发消息
+
+每条 QQ 消息进入模型前，`qq_bot.py` 会把当前 @ 机器人的发送者信息写入 system prompt：
+
+- **名字/昵称**：优先取官方事件中的 `author.username`、成员昵称等字段。
+- **QQ号/用户标识**：取 `author.openid`（群聊为 `member_openid`，单聊为 `user_openid`，频道为 `id`）。
+- **会话场景与群 `group_openid`**：群聊时会一并提供，供模型识别当前群。
+
+> **平台限制**：QQ 开放平台官方机器人接口通常只返回用户 openid，不返回真实 QQ 号码；群聊 @ 事件一般也不包含昵称。因此应用会把 openid 作为“QQ号/唯一用户标识”交给模型；如果官方事件提供了昵称则一并传入，否则显示“未知”。请勿把 openid 当作真实 QQ 号对外展示。
+
+模型还可以调用受控工具主动发消息：
+
+```xml
+<tool_call>{"name": "send_message", "arguments": {"target_type": "user", "target_id": "对方openid", "content": "主动发送的内容"}}</tool_call>
+```
+
+- `target_type` 支持 `"user"`（单聊）和 `"group"`（群聊）。
+- 省略 `target_id` 时，默认发给当前发送者（`user`）或当前群（`group`）。
+- 底层调用 `qqbot-sdk` 的 `send_c2c_message` / `send_group_message`，不携带被动回复的 `msg_id`，属于主动消息。
+- 主动消息受 QQ 开放平台权限、频率/额度及沙箱规则限制；若平台拒绝，错误会记录在日志中，模型会继续正常回复当前消息。
+- 为避免模型滥用，单条消息最多执行 4 个工具调用，单次内容长度上限 4000 字符。
+
 ## 模型说明
 
 ### 默认模型
@@ -177,7 +199,7 @@ termux-setup-storage
 
 ### 自动下载
 
-首次启动如果模型缺失，界面会引导下载。也可以手动执行：
+Android 应用首次启动如果模型缺失，会自动在应用内下载（支持断点续传和 GGUF 校验），并在界面显示进度。命令行环境也可以手动执行：
 
 ```bash
 python scripts/download_model.py
@@ -261,15 +283,15 @@ Android 应用启动子服务时会把运行时配置作为环境变量注入 `q
 
 1. 安装 APK 并打开应用。
 2. 按界面提示授予共享存储 /「所有文件访问权限」；若设备限制直接访问，使用「选择工作空间目录」并授权主存储目录中的目标文件夹。
-3. 配置 QQ 凭证（通过运行时环境配置注入 `QQ_APPID`、`QQ_SECRET`，切勿硬编码）。
-4. 点击「启动引擎」，Foreground Service 启动推理服务和 QQ Bot 服务，首次启动自动创建目录。
-5. 如果模型缺失，按界面引导自动下载，或将 GGUF 放到 `Download/LocalQQAgent/models` 后点击「重新加载模型」。
-6. 等待健康状态显示模型已加载、QQ Bot 已连接，即可在 QQ 中测试。
+3. 在应用界面填写 QQ AppID 和 AppSecret（仅保存在本机，由服务注入内嵌 Python 的 `QQ_APPID`、`QQ_SECRET` 环境变量，切勿硬编码到代码中）。
+4. 点击「启动引擎」，Foreground Service 在应用进程内启动推理服务和 QQ Bot 服务，首次启动自动创建目录，无需 Termux。
+5. 如果模型缺失，应用会自动下载；也可将 GGUF 放到 `Download/LocalQQAgent/models` 后点击「重新加载模型」。
+6. 等待健康状态显示模型已加载、QQ Bot 已连接，即可在 QQ 中 @ 机器人或私聊测试。
 
 界面按钮与状态：
 
-- **启动引擎**：启动 Foreground Service，托管本地 HTTP 服务和 QQ Bot 服务。
-- **停止**：停止 Bot、推理子进程并退出前台服务。
+- **启动引擎**：启动 Foreground Service，在应用内启动本地 HTTP 服务和 QQ Bot 服务。
+- **停止**：停止 Bot、推理服务并退出前台服务。
 - **推理服务健康卡片**：轮询 `http://127.0.0.1:8080/health`，显示模型加载状态、实际模型名和加载中/错误信息。
 - **QQ Bot 连接状态**：显示 Bot 进程运行与连接状态。
 - **选择工作空间目录**：系统目录选择器授权并持久化目录，映射为 `AGENT_WORKSPACE`。
@@ -342,7 +364,7 @@ OpenAI Chat Completions 兼容接口，支持：
 
 **Q：应用提示没有共享存储权限？**
 
-Android 11+ 请到系统设置中开启本应用的「所有文件访问权限」；Android 8–10 请授予存储权限。Termux 中请先执行 `termux-setup-storage`。不要将工作空间改为应用私有目录，否则文件管理器无法直接访问。
+Android 11+ 请到系统设置中开启本应用的「所有文件访问权限」；Android 8–10 请授予存储权限。Android 应用本身已内嵌 Python，无需 Termux；若使用命令行版本，Termux 中请先执行 `termux-setup-storage`。不要将工作空间改为应用私有目录，否则文件管理器无法直接访问。
 
 **Q：文件管理器改了 `MEMORY.md` 不生效？**
 

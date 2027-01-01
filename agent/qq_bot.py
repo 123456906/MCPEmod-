@@ -87,6 +87,9 @@ def extract_sender_info(msg: Any) -> SenderInfo:
     raw_member = raw.get("member") if isinstance(raw, dict) else None
     if not isinstance(raw_member, dict):
         raw_member = {}
+    author_raw = getattr(author, "raw", None) if author is not None else None
+    if not isinstance(author_raw, dict):
+        author_raw = {}
 
     qq_id = ""
     if author is not None:
@@ -109,6 +112,10 @@ def extract_sender_info(msg: Any) -> SenderInfo:
         raw_author.get("nickname"),
         raw_author.get("nick"),
         raw_author.get("name"),
+        author_raw.get("username"),
+        author_raw.get("nickname"),
+        author_raw.get("nick"),
+        author_raw.get("name"),
         raw_member.get("nick"),
         raw_member.get("nickname"),
     )
