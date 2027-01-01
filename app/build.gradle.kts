@@ -2,6 +2,7 @@ plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
+    id("com.chaquo.python")
 }
 
 android {
@@ -13,7 +14,12 @@ android {
         minSdk = 26
         targetSdk = 35
         versionCode = 1
-        versionName = "0.1.0"
+        versionName = "0.2.0"
+
+        ndk {
+            // pylolm 原生库仅提供 Android arm64-v8a
+            abiFilters += listOf("arm64-v8a")
+        }
     }
 
     buildTypes {
@@ -35,10 +41,35 @@ android {
         compose = true
     }
 
+    packaging {
+        jniLibs {
+            // 让 pylolm 的 .so 解压到 nativeLibraryDir，供 ctypes 直接加载
+            useLegacyPackaging = true
+        }
+    }
+}
+
+chaquopy {
+    defaultConfig {
+        version = "3.12"
+        buildPython("python3")
+        pip {
+            install("pylolm==0.1.5")
+            install("qqbot-sdk==0.1.0")
+            install("aiohttp==3.10.10")
+            install("cryptography==42.0.8")
+            install("yarl==1.9.3")
+            install("multidict==6.0.4")
+            install("frozenlist==1.4.0")
+            install("jinja2==3.1.4")
+            install("MarkupSafe==2.1.5")
+        }
+        extractPackages("pylolm", "qqbot")
+    }
     sourceSets {
         getByName("main") {
-            // 将 agent/ 与 scripts/ 作为 assets 打入 APK，由 Foreground Service 解压后交给 Python 运行。
-            assets.srcDirs("../agent", "../scripts")
+            srcDir("../agent")
+            srcDir("src/main/python")
         }
     }
 }

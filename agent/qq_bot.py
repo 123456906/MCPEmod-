@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 import math
@@ -14,7 +15,7 @@ import os
 import re
 import urllib.error
 import urllib.request
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlsplit
@@ -38,7 +39,7 @@ TIMEOUT_ENV = "INFERENCE_TIMEOUT"
 APPID_ENV = "QQ_APPID"
 SECRET_ENV = "QQ_SECRET"
 
-ALLOWED_TOOLS = ("append_memory", "update_active")
+ALLOWED_TOOLS = ("append_memory", "update_active", "send_message")
 _TOOL_BLOCK_RE = re.compile(r"<tool_call>\s*(.*?)\s*</tool_call>", re.IGNORECASE | re.DOTALL)
 
 logger = logging.getLogger("localqqagent.qq_bot")
@@ -56,6 +57,74 @@ class InferenceUnavailableError(RuntimeError):
 class ToolCall:
     name: str
     content: str
+    target_type: str | None = None
+    target_id: str | None = None
+
+
+@dataclass(frozen=True)
+class SenderInfo:
+    """当前 @ 机器人的发送者信息（QQ 官方接口提供 openid 等字段）。"""
+
+    qq_id: str = ""
+    name: str = ""
+    scene: str = ""
+    group_openid: str = ""
+
+
+def _first_text(*values: Any) -> str:
+    for value in values:
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return ""
+
+
+def extract_sender_info(msg: Any) -> SenderInfo:
+    author = getattr(msg, "author", None)
+    raw = getattr(msg, "raw", None)
+    raw_author = raw.get("author") if isinstance(raw, dict) else None
+    if not isinstance(raw_author, dict):
+        raw_author = {}
+    raw_member = raw.get("member") if isinstance(raw, dict) else None
+    if not isinstance(raw_member, dict):
+        raw_member = {}
+
+    qq_id = ""
+    if author is not None:
+        try:
+            qq_id = getattr(author, "openid", None) or ""
+        except Exception:
+            qq_id = ""
+        for attr in ("member_openid", "user_openid", "id"):
+            if not qq_id:
+                qq_id = getattr(author, attr, None) or ""
+    qq_id = _first_text(qq_id, raw_author.get("member_openid"), raw_author.get("user_openid"), raw_author.get("id"))
+
+    member = getattr(msg, "member", None)
+    name = _first_text(
+        getattr(author, "username", None) if author is not None else None,
+        getattr(author, "nickname", None) if author is not None else None,
+        getattr(author, "name", None) if author is not None else None,
+        getattr(member, "nick", None) if member is not None else None,
+        raw_author.get("username"),
+        raw_author.get("nickname"),
+        raw_author.get("nick"),
+        raw_author.get("name"),
+        raw_member.get("nick"),
+        raw_member.get("nickname"),
+    )
+
+    scene_obj = getattr(msg, "scene", None)
+    scene_value = getattr(scene_obj, "value", None) if scene_obj is not None else None
+    scene = _first_text(
+        scene_value if isinstance(scene_value, str) else None,
+        scene_obj if isinstance(scene_obj, str) else None,
+        getattr(msg, "event_type", None),
+    )
+    group_openid = _first_text(
+        getattr(msg, "group_openid", None),
+        raw.get("group_openid") if isinstance(raw, dict) else None,
+    )
+    return SenderInfo(qq_id=qq_id, name=name, scene=scene, group_openid=group_openid)
 
 
 def load_qq_credentials(environ: Mapping[str, str] | None = None) -> tuple[str, str]:
@@ -107,7 +176,28 @@ def parse_inference_timeout(raw: str | float | None = None) -> float:
     return timeout
 
 
-def build_system_prompt(memory_context: str) -> str:
+def _sender_prompt(sender: SenderInfo | None) -> str:
+    if sender is None:
+        return ""
+    qq_id = sender.qq_id or "未知"
+    name = sender.name or "未知（QQ 官方事件未提供昵称）"
+    lines = [
+        "\n\n当前 @ 你的用户信息（请据此识别是谁在和你说话）：",
+        f"- 名字/昵称：{name}",
+        f"- QQ号/用户标识：{qq_id}",
+    ]
+    if sender.scene:
+        lines.append(f"- 会话场景：{sender.scene}")
+    if sender.group_openid:
+        lines.append(f"- 当前群 group_openid：{sender.group_openid}")
+    lines.append(
+        "说明：QQ 官方机器人接口通常只返回 openid（群聊为 member_openid，单聊为 user_openid），"
+        "不返回真实 QQ 号码；请把上面的用户标识当作该用户的 QQ 号/唯一 ID。"
+    )
+    return "\n".join(lines)
+
+
+def build_system_prompt(memory_context: str, sender: SenderInfo | None = None) -> str:
     context = (memory_context or "").strip() or "（工作空间暂无内容）"
     return (
         "你是 Local QQ Agent，一个运行在用户手机本地的 QQ 助手，不调用云端模型。"
@@ -115,20 +205,29 @@ def build_system_prompt(memory_context: str) -> str:
         "以下是工作空间中的长期记忆、用户信息和当前状态：\n"
         "<workspace_context>\n"
         f"{context}\n"
-        "</workspace_context>\n\n"
-        "你可以使用两个受控写入工具维护工作空间（不能指定任何文件路径）：\n"
+        "</workspace_context>"
+        f"{_sender_prompt(sender)}\n\n"
+        "你可以使用以下受控工具（不能指定任何文件路径或执行其他操作）：\n"
         "- append_memory(content)：把需要长期记住的信息追加到 MEMORY.md。\n"
-        "- update_active(content)：覆盖更新 ACTIVE.md，记录当前任务或状态。\n\n"
+        "- update_active(content)：覆盖更新 ACTIVE.md，记录当前任务或状态。\n"
+        "- send_message(target_type, target_id, content)：主动给 QQ 用户或群发送一条消息；"
+        'target_type 为 "user"（单聊用户）或 "group"（群），target_id 为对方的 openid/group_openid，'
+        "省略 target_id 时默认发给当前发送者/当前群。\n\n"
         "需要调用工具时，在回复中输出如下格式（可多次调用，但不要编造路径或执行其他操作）：\n"
         '<tool_call>{"name": "append_memory", "arguments": {"content": "要记住的内容"}}</tool_call>\n'
         '<tool_call>{"name": "update_active", "arguments": {"content": "当前状态"}}</tool_call>\n'
+        '<tool_call>{"name": "send_message", "arguments": {"target_type": "user", "target_id": "对方openid", "content": "要主动发送的内容"}}</tool_call>\n'
         "只在确有必要时调用工具；调用工具时仍需在工具块之外给用户正常回复。"
     )
 
 
-def build_messages(memory_context: str, user_text: str) -> list[dict[str, str]]:
+def build_messages(
+    memory_context: str,
+    user_text: str,
+    sender: SenderInfo | None = None,
+) -> list[dict[str, str]]:
     return [
-        {"role": "system", "content": build_system_prompt(memory_context)},
+        {"role": "system", "content": build_system_prompt(memory_context, sender)},
         {"role": "user", "content": user_text},
     ]
 
@@ -149,20 +248,22 @@ def _parse_tool_payload(raw: str) -> ToolCall | None:
         return None
 
     arguments = payload.get("arguments")
+    args: dict[str, Any]
     content: Any = None
     if isinstance(arguments, dict):
-        content = arguments.get("content")
+        args = arguments
     elif isinstance(arguments, str):
         try:
             parsed_args = json.loads(arguments)
         except json.JSONDecodeError:
             parsed_args = None
-        if isinstance(parsed_args, dict) and "content" in parsed_args:
-            content = parsed_args.get("content")
+        if isinstance(parsed_args, dict):
+            args = parsed_args
         else:
-            content = arguments
-    elif "content" in payload:
-        content = payload.get("content")
+            args = {"content": arguments}
+    else:
+        args = payload
+    content = args.get("content", payload.get("content"))
 
     if not isinstance(content, str) or not content.strip():
         logger.warning("工具 %s 缺少有效的 content，已忽略", name)
@@ -171,7 +272,34 @@ def _parse_tool_payload(raw: str) -> ToolCall | None:
     if len(content) > MAX_TOOL_CONTENT_CHARS:
         logger.warning("工具 %s 的 content 超过长度限制 %d，已忽略", name, MAX_TOOL_CONTENT_CHARS)
         return None
-    return ToolCall(name=name, content=content)
+
+    if name != "send_message":
+        return ToolCall(name=name, content=content)
+
+    raw_target_type = args.get("target_type", args.get("type", payload.get("target_type", "user")))
+    target_type = _first_text(raw_target_type).lower()
+    if target_type in ("", "user", "c2c", "current"):
+        target_type = "user"
+    elif target_type in ("group", "current_group"):
+        target_type = "group"
+    else:
+        logger.warning("send_message 的 target_type 不受支持: %r", raw_target_type)
+        return None
+
+    raw_target_id = args.get(
+        "target_id",
+        args.get("id", args.get("openid", args.get("group_openid", payload.get("target_id", "")))),
+    )
+    if raw_target_id is None:
+        raw_target_id = ""
+    if not isinstance(raw_target_id, str):
+        logger.warning("send_message 的 target_id 必须是字符串，已忽略")
+        return None
+    target_id = raw_target_id.strip()
+    if len(target_id) > 200:
+        logger.warning("send_message 的 target_id 过长，已忽略")
+        return None
+    return ToolCall(name=name, content=content, target_type=target_type, target_id=target_id)
 
 
 def extract_tool_calls(text: str) -> tuple[str, list[ToolCall]]:
@@ -201,7 +329,7 @@ def extract_tool_calls(text: str) -> tuple[str, list[ToolCall]]:
 
 
 def execute_tool_calls(calls: list[ToolCall], workspace_api: Any | None = None) -> int:
-    """执行受控写入工具；只允许 append_memory 和 update_active。"""
+    """同步执行工作空间写入工具（保留给命令行/测试使用）。"""
     api = workspace if workspace_api is None else workspace_api
     executed = 0
     for call in calls:
@@ -210,12 +338,55 @@ def execute_tool_calls(calls: list[ToolCall], workspace_api: Any | None = None) 
                 api.append_memory(call.content)
             elif call.name == "update_active":
                 api.update_active(call.content)
+            elif call.name == "send_message":
+                logger.warning("当前同步执行器不支持主动发消息，已跳过")
+                continue
             else:
                 logger.warning("忽略未知工具: %s", call.name)
                 continue
             executed += 1
         except Exception:
             logger.exception("执行受控写入工具 %s 失败", call.name)
+    return executed
+
+
+async def execute_tool_calls_async(
+    calls: list[ToolCall],
+    workspace_api: Any | None = None,
+    proactive_sender: Callable[[str, str, str], Any] | None = None,
+    sender: SenderInfo | None = None,
+) -> int:
+    """执行受控工具：工作空间写入，以及通过 QQ 官方 API 主动发消息。"""
+    api = workspace if workspace_api is None else workspace_api
+    executed = 0
+    for call in calls:
+        try:
+            if call.name == "append_memory":
+                await asyncio.to_thread(api.append_memory, call.content)
+            elif call.name == "update_active":
+                await asyncio.to_thread(api.update_active, call.content)
+            elif call.name == "send_message":
+                if proactive_sender is None:
+                    logger.warning("未配置 QQ 主动消息发送器，已跳过 send_message")
+                    continue
+                target_type = call.target_type or "user"
+                target_id = call.target_id or ""
+                if target_type == "user" and not target_id:
+                    target_id = sender.qq_id if sender is not None else ""
+                elif target_type == "group" and not target_id:
+                    target_id = sender.group_openid if sender is not None else ""
+                if not target_id:
+                    logger.warning("主动发消息缺少 target_id，且当前会话没有可用的默认目标")
+                    continue
+                result = proactive_sender(target_type, target_id, call.content)
+                if inspect.isawaitable(result):
+                    await result
+            else:
+                logger.warning("忽略未知工具: %s", call.name)
+                continue
+            executed += 1
+        except Exception:
+            logger.exception("执行受控工具 %s 失败", call.name)
     return executed
 
 
@@ -314,9 +485,15 @@ class InferenceClient:
 class QQAgent:
     """处理单条 QQ 消息：读取上下文 → 调用本地模型 → 执行受控工具 → 回复并记录日志。"""
 
-    def __init__(self, inference_client: Any, workspace_api: Any | None = None) -> None:
+    def __init__(
+        self,
+        inference_client: Any,
+        workspace_api: Any | None = None,
+        proactive_sender: Callable[[str, str, str], Any] | None = None,
+    ) -> None:
         self.inference_client = inference_client
         self.workspace = workspace if workspace_api is None else workspace_api
+        self.proactive_sender = proactive_sender
 
     async def handle_message(self, msg: Any) -> None:
         user_text = self._extract_user_text(msg)
@@ -327,8 +504,9 @@ class QQAgent:
             await self._safe_log("assistant", reply)
             return
 
+        sender = extract_sender_info(msg)
         memory_context = await self._load_context()
-        messages = build_messages(memory_context, user_text)
+        messages = build_messages(memory_context, user_text, sender)
 
         try:
             raw_reply = await asyncio.to_thread(self.inference_client.chat, messages)
@@ -342,14 +520,19 @@ class QQAgent:
             cleaned, tool_calls = extract_tool_calls(raw_reply)
             executed = 0
             if tool_calls:
-                executed = await asyncio.to_thread(execute_tool_calls, tool_calls, self.workspace)
-                logger.info("已执行 %d/%d 个受控写入工具调用", executed, len(tool_calls))
+                executed = await execute_tool_calls_async(
+                    tool_calls,
+                    self.workspace,
+                    self.proactive_sender,
+                    sender,
+                )
+                logger.info("已执行 %d/%d 个受控工具调用", executed, len(tool_calls))
             reply = cleaned.strip()
             if not reply:
                 if executed:
-                    reply = "已更新工作空间记忆。"
+                    reply = "已完成工具操作。"
                 elif tool_calls:
-                    reply = "工作空间写入失败，请检查共享存储权限。"
+                    reply = "工具调用失败，请检查共享存储权限或 QQ 消息权限。"
                 else:
                     reply = "模型返回了空回复，请稍后再试。"
 
@@ -394,6 +577,8 @@ def create_bot(
     inference_client: Any | None = None,
     workspace_api: Any | None = None,
     log_level: str | None = None,
+    on_ready: Callable[[Any], Any] | None = None,
+    on_error: Callable[[str, Exception, Any], Any] | None = None,
 ) -> Any:
     """创建并配置 QQ 官方 Bot（WebSocket 模式）。"""
     try:
@@ -403,11 +588,20 @@ def create_bot(
             "未安装 qqbot-sdk。请执行 pip install qqbot-sdk（会同时安装 aiohttp、cryptography）。"
         ) from exc
 
+    bot = qqbot.Bot(appid, secret, log_level=log_level)
+
+    async def _send_proactive(target_type: str, target_id: str, content: str) -> Any:
+        if target_type == "user":
+            return await bot.api.send_c2c_message(target_id, content=content)
+        if target_type == "group":
+            return await bot.api.send_group_message(target_id, content=content)
+        raise ValueError(f"不支持的主动消息目标类型: {target_type}")
+
     agent = QQAgent(
         inference_client or InferenceClient(),
         workspace_api,
+        proactive_sender=_send_proactive,
     )
-    bot = qqbot.Bot(appid, secret, log_level=log_level)
 
     @bot.on_message
     async def _handle_message(msg: Any) -> None:
@@ -416,6 +610,10 @@ def create_bot(
     @bot.on_ready
     async def _handle_ready(ready: Any) -> None:
         logger.info("QQ Bot 已连接（官方 WebSocket READY）")
+        if on_ready is not None:
+            result = on_ready(ready)
+            if inspect.isawaitable(result):
+                await result
 
     @bot.on_error
     async def _handle_error(event_type: str, error: Exception, data: Any) -> None:
@@ -425,6 +623,10 @@ def create_bot(
             error,
             exc_info=(type(error), error, error.__traceback__),
         )
+        if on_error is not None:
+            result = on_error(event_type, error, data)
+            if inspect.isawaitable(result):
+                await result
 
     bot.add_websocket()
     return bot

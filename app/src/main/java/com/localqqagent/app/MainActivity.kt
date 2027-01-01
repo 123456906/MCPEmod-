@@ -205,7 +205,7 @@ private fun MainScreen() {
                             color = MaterialTheme.colorScheme.onErrorContainer,
                         )
                         Text(
-                            text = "Python 子进程需要直接读写 ${AgentConfig.DEFAULT_WORKSPACE} 与 ${AgentConfig.DEFAULT_MODEL_DIR}。" +
+                            text = "应用内嵌的 Python 运行时需要直接读写 ${AgentConfig.DEFAULT_WORKSPACE} 与 ${AgentConfig.DEFAULT_MODEL_DIR}。" +
                                 "Android 11+ 请开启“所有文件访问权限”；Android 8–10 请授予存储权限。" +
                                 "否则无法创建工作空间与模型文件，不会静默改用私有目录。",
                             style = MaterialTheme.typography.bodySmall,
@@ -309,7 +309,7 @@ private fun MainScreen() {
                     ) {
                         Text("模型缺失或加载失败", fontWeight = FontWeight.Bold)
                         Text(
-                            text = "首次启动会自动调用 download_model.py 下载约 1 GB 的 " +
+                            text = "首次启动会在应用内自动下载约 1 GB 的 " +
                                 "${AgentConfig.MODEL_FILENAME}。若自动下载不可用，可手动下载后放入模型目录，再点击“重新加载模型”。",
                             style = MaterialTheme.typography.bodySmall,
                         )
@@ -386,7 +386,7 @@ private fun MainScreen() {
 
             StatusCard(title = "QQ 机器人凭证") {
                 Text(
-                    text = "Python 侧只从环境变量 QQ_APPID、QQ_SECRET 读取凭证；这里填写的内容仅保存在本机，由 Foreground Service 注入子进程环境，不硬编码到代码中。",
+                    text = "内嵌 Python 只从环境变量 QQ_APPID、QQ_SECRET 读取凭证；这里填写的内容仅保存在本机，由 Foreground Service 注入应用内 Python 环境，不硬编码到代码中。",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
