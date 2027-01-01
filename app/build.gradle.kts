@@ -56,7 +56,7 @@ chaquopy {
         pip {
             install("pylolm==0.1.5")
             install("qqbot-sdk==0.1.0")
-            install("aiohttp==3.10.10")
+            install("aiohttp==3.9.1")
             install("cryptography==42.0.8")
             install("yarl==1.9.3")
             install("multidict==6.0.4")
